@@ -82,6 +82,42 @@ inline Bytes pack_request_envelope(double timestamp, const Bytes& path_hash, con
 // etc.) and both Python umsgpack and this C++ Packer follow it, so the re-
 // packed prefix is byte-identical to what was on the wire.
 
+// File responses (Python RNS Link.handle_request file_response path) are sent
+// as RNS.Resource(file_handle, metadata=packed_metadata, ...) — the Resource
+// payload on the wire is [metadata_size (3 bytes) || packed_metadata ||
+// file_bytes] with has_metadata set. Python receives the leading metadata
+// (Resource.__receive_part strips it) and the app callback sees only the raw
+// file bytes; the C++ port has no metadata support, so strip it here to keep
+// the client callback payload identical to the Python reference.
+inline bool strip_file_response_metadata(const Bytes& resource_data, size_t metadata_size, Bytes& out_file_bytes) {
+    const size_t prefix_len = 3 + metadata_size;
+    if (resource_data.size() < prefix_len) return false;
+    out_file_bytes = resource_data.mid(prefix_len);
+    return true;
+}
+
+// Trampoline for the per-part progress callback of an accepted response
+// resource. Mirrors Python (Link.py:1025), which binds
+// progress_callback=pending_request.response_resource_progress at accept time
+// so the app's request-level progress callback fires as resource parts arrive.
+// The C++ progress callback is a C function pointer, so it cannot bind a
+// member — this free function is the equivalent: it resolves the owning Link
+// from the resource itself and matches the pending receipt by request_id
+// (read from the advertisement). Runs on the RNS thread; the receipt only
+// forwards to the app progress callback.
+static void response_resource_progress_trampoline(const RNS::Resource& resource) {
+    if (!resource || !resource.link()) return;
+    if (!resource.request_id() || resource.request_id().size() == 0) return;
+    std::vector<RNS::RequestReceipt> pending(resource.link().pending_requests().begin(),
+        resource.link().pending_requests().end());
+    for (RNS::RequestReceipt& r : pending) {
+        if (r.request_id() == resource.request_id()) {
+            r.response_resource_progress(resource);
+            return;
+        }
+    }
+}
+
 // Parse [bin(request_id), <raw_payload>] -> request_id, remainder.
 inline bool unpack_response_envelope(const Bytes& packed, Bytes& out_request_id, Bytes& out_raw_payload) {
     if (!packed || packed.size() < 2) return false;
@@ -1121,14 +1157,39 @@ void Link::response_resource_concluded(const Resource& resource) {
 		//p unpacked_response = umsgpack.unpackb(packed_response)
 		//p request_id        = unpacked_response[0]
 		//p response_data     = unpacked_response[1]
-		// Splice: parse the leading [request_id] and slice the trailing raw
-		// msgpack bytes as response_data, so client-side callbacks receive
-		// the same payload whether the response was a Packet or a Resource.
+		// Two wire shapes reach here (both via Resource, both matching Python
+		// RNS Link.handle_request):
+		//  1. Non-file responses: the peer packed umsgpack.packb([request_id,
+		//     response]) into a Resource. The leading [request_id, ...] prefix
+		//     is spliced out and the trailing raw msgpack bytes are the payload.
+		//  2. File responses (e.g. NomadNet /media): the peer sent the raw
+		//     file handle as an RNS.Resource with an optional msgpack metadata
+		//     prefix ([3-byte size || metadata]) and the request_id carried on
+		//     the advertisement (resource.request_id()). There is NO msgpack
+		//     envelope; the payload is the raw file bytes after the metadata.
+		//     (The C++ port has no metadata support, so strip it here.)
 		Bytes request_id;
 		Bytes response_data;
-		if (!unpack_response_envelope(packed_response, request_id, response_data)) {
-			DEBUG("Failed to parse incoming response resource envelope");
-			return;
+		const bool enveloped = unpack_response_envelope(packed_response, request_id, response_data);
+		if (!enveloped) {
+			if (!resource.request_id() || resource.request_id().size() == 0) {
+				DEBUG("Failed to parse incoming response resource envelope");
+				return;
+			}
+			request_id = resource.request_id();
+			response_data = packed_response;
+			if (resource.has_metadata() && response_data.size() >= 3) {
+				Bytes file_bytes;
+				const size_t metadata_size =
+					(static_cast<size_t>(response_data[0]) << 16) |
+					(static_cast<size_t>(response_data[1]) << 8) |
+					static_cast<size_t>(response_data[2]);
+				if (!strip_file_response_metadata(response_data, metadata_size, file_bytes)) {
+					DEBUG("File response payload shorter than its metadata prefix");
+					return;
+				}
+				response_data = file_bytes;
+			}
 		}
 
 		handle_response(request_id, response_data, resource.total_size(), resource.size());
@@ -1341,7 +1402,8 @@ void Link::receive(const Packet& packet) {
 										break;
 									}
 									Resource response_resource = Resource::accept(
-										packet, /*callback=*/nullptr, /*progress_callback=*/nullptr,
+										packet, /*callback=*/nullptr,
+										/*progress_callback=*/response_resource_progress_trampoline,
 										request_id, pending_request.max_response_size());
 									if (response_resource) {
 										if (pending_request.response_transfer_size() == 0) {

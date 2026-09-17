@@ -116,8 +116,13 @@ target_compile_options(microReticulum PRIVATE
 # PUBLIC compile definitions — translation units that consume our public
 # headers (tests, examples, interop senders) must see the same macros or
 # things like the OS.h filesystem wrappers and persistence types ODR-diverge.
-target_compile_definitions(microReticulum PUBLIC
+# NATIVE intentionally stays PRIVATE: no public header references it (it only
+# gates BZ2.cpp internals) and exporting it as a macro breaks consumers that
+# use NATIVE as a real identifier (e.g. Pyxis ImageDimension::NATIVE).
+target_compile_definitions(microReticulum PRIVATE
     NATIVE
+)
+target_compile_definitions(microReticulum PUBLIC
     USTORE_USE_UNIVERSALFS
 )
 if(RNS_USE_FS)

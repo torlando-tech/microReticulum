@@ -1531,6 +1531,16 @@ bool Resource::is_response() const {
 	return _object->_is_response;
 }
 
+bool Resource::has_metadata() const {
+	assert(_object);
+	return _object->_has_metadata;
+}
+
+const Link& Resource::link() const {
+	assert(_object);
+	return _object->_link;
+}
+
 bool Resource::initiator() const {
 	assert(_object);
 	return _object->_initiator;

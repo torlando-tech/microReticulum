@@ -170,7 +170,9 @@ namespace RNS {
 		size_t size() const;
 		size_t total_size() const;
 		bool is_response() const;
+		bool has_metadata() const;
 		bool initiator() const;
+		const Link& link() const;
 
 		// Per-resource RESOURCE_REQ packet-hash dedupe (used by the Link
 		// dispatcher to drop retransmitted requests). Mirror Python
