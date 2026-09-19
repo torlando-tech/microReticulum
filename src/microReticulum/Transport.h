@@ -275,10 +275,10 @@ namespace RNS {
 		static void start(const Reticulum& reticulum_instance);
 		static void loop();
 		static void jobs();
-		// Test hooks for the jobs() self-re-entrancy guard (LIBRARY_TEST).
-#ifdef LIBRARY_TEST
 		static void jobs_depth_inc();
 		static void jobs_depth_dec();
+		// Test hooks for the jobs() self-re-entrancy guard (LIBRARY_TEST).
+#ifdef LIBRARY_TEST
 		static int jobs_depth() { return _jobs_depth; }
 		// Force the per-second link checks (and therefore the resource
 		// watchdog pump) to run on the next jobs() call.
