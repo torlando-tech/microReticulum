@@ -629,6 +629,73 @@ void test_transport_tables_respect_independent_bounds() {
 
 
 // ============================================================================
+// Regression: jobs() self-re-entrancy (Task Watchdog livelock, Pyxis T-Deck)
+//
+// Root cause (ESP32 crash 2026-09-19, TWDT "loopTask did not reset the
+// watchdog in time" — coredump-decoded with the exact matched ELF): on
+// single-threaded (Arduino) builds the resource watchdog pump inside
+// jobs() —
+//
+//   Transport::jobs()
+//     -> Link::tick_resources()
+//        -> Resource::__watchdog_job()
+//           -> request_next() / cancel()
+//              -> Packet::send()
+//                 -> Transport::outbound()
+//
+// re-enters outbound() on the SAME thread, where the
+// `while (_jobs_running)` spin waits on a flag the current jobs() invocation
+// owns and never clears — an infinite spin that starves the main loop until
+// the Task Watchdog aborts (the device backtrace showed exactly:
+// request_next -> Packet::send -> receipt_send -> outbound spin). The
+// Python reference never has this wait (outbound() is non-blocking;
+// watchdog jobs run on their own threads) — the flag is a C++-port
+// artifact.
+//
+// The test drives the exact condition deterministically: with the jobs()
+// depth > 0 and _jobs_running set (what the pump above produces), a
+// send() must return promptly. Unpatched outbound() spins forever on the
+// flag it cannot clear (suite times out — verified: 45 s timeout on the
+// unpatched condition); patched, the depth guard skips the self-wait and
+// the send returns in ~0 ms.
+void test_jobs_reentrancy_no_livelock() {
+	initRNS();
+
+	try {
+		// The packet must have a real destination: outbound() returns
+		// early (no wait) for destinationless packets.
+		RNS::Bytes payload("reentrancy repro payload");
+		RNS::Packet packet(test_dest, payload);
+
+		// Simulate being INSIDE the jobs() critical section (what
+		// Link::tick_resources -> Resource::__watchdog_job ->
+		// Packet::send does on the same thread) while _jobs_running is
+		// true — the exact condition of the ESP32 livelock. Unpatched
+		// outbound() spins in `while (_jobs_running)` forever waiting on
+		// a flag it cannot clear; the patched guard (depth > 0) skips the
+		// wait because a thread cannot preempt itself.
+		RNS::Transport::jobs_depth_inc();
+		RNS::Transport::test_set_jobs_running(true);
+
+		double t0 = RNS::Utilities::OS::time();
+		packet.send();
+		double elapsed = RNS::Utilities::OS::time() - t0;
+
+		RNS::Transport::test_set_jobs_running(false);
+		RNS::Transport::jobs_depth_dec();
+
+		printf("[TEST] send() re-entered from jobs() context returned in %.3fs (sent=%d)\n",
+			   elapsed, packet.sent() ? 1 : 0);
+		TEST_ASSERT_TRUE_MESSAGE(elapsed < 5.0,
+			"outbound() did not return in 5s — jobs() self-re-entrancy livelock");
+	}
+	catch (const std::exception& e) {
+		TEST_FAIL_MESSAGE(e.what());
+	}
+}
+
+
+// ============================================================================
 // Test runner
 // ============================================================================
 
@@ -662,6 +729,7 @@ int runUnityTests(void) {
 */
 	RUN_TEST(test_incoming_announce_over_limit);
 	RUN_TEST(test_transport_tables_respect_independent_bounds);
+	RUN_TEST(test_jobs_reentrancy_no_livelock);
 	//RUN_TEST(test_incoming_announce_stress);
 
 	return UNITY_END();

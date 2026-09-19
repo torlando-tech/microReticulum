@@ -121,7 +121,11 @@ bool store_bounded_by_timestamp(Table& table, const Bytes& key, const Entry& ent
 
 /*static*/ double Transport::_start_time				= 0.0;
 /*static*/ bool Transport::_jobs_locked					= false;
-/*static*/ bool Transport::_jobs_running				= false;
+/*static*/ bool Transport::_jobs_running					= false;
+/*static*/ int Transport::_jobs_depth					= 0;
+
+/*static*/ void Transport::jobs_depth_inc() { _jobs_depth++; }
+/*static*/ void Transport::jobs_depth_dec() { if (_jobs_depth > 0) _jobs_depth--; }
 /*static*/ float Transport::_job_interval				= 0.250;
 /*static*/ double Transport::_jobs_last_run				= 0.0;
 /*static*/ double Transport::_links_last_checked		= 0.0;
@@ -240,10 +244,22 @@ static void pg_summary(const char* tag) {
 #endif // RNS_USE_FS && RNS_PERSIST_PATHS && RNS_PATHGET_DIAG
 // ==== END DIAGNOSTIC ====
 
+// RAII: marks the calling thread as being INSIDE the jobs() critical
+// section so outbound()/inbound() skip their `while (_jobs_running)` wait
+// (self-re-entrancy from the resource-watchdog pump — see Transport.h).
+// Also used by start(), which holds _jobs_running across setup work.
+struct JobsDepthGuard {
+	JobsDepthGuard()  { Transport::jobs_depth_inc(); }
+	~JobsDepthGuard() { Transport::jobs_depth_dec(); }
+};
+
 /*static*/ void Transport::start(const Reticulum& reticulum_instance) {
 	INFO("Transport starting...");
 	_owner = reticulum_instance;
 
+	// start() holds _jobs_running across its setup work (same
+	// self-re-entrancy exposure as jobs() — see JobsDepthGuard).
+	JobsDepthGuard _jobs_depth_guard;
 	_jobs_running = true;
 
 	// Wire size caps into the GenerationalSet containers (no-op if already set
@@ -467,6 +483,7 @@ static void pg_summary(const char* tag) {
 	std::vector<Packet> outgoing;
 	std::set<Bytes> path_requests;
 	int count;
+	JobsDepthGuard _jobs_depth_guard;
 	_jobs_running = true;
 
 	try {
@@ -1016,8 +1033,8 @@ static void pg_summary(const char* tag) {
 
 	TRACEF("Transport::outbound: destination=%s hops=%d", packet.destination_hash().toHex().c_str(), packet.hops());
 
-	while (_jobs_running) {
-		TRACE("Transport::outbound: sleeping...");
+	while (_jobs_running && _jobs_depth == 0) {
+		//TRACE("Transport::outbound: sleeping...");
 		OS::sleep(0.0005);
 	}
 	_jobs_locked = true;
@@ -1585,8 +1602,8 @@ PG(s_pg_outbound);  // DIAG
 	}
 */
 
-	while (_jobs_running) {
-		TRACE("Transport::inbound: sleeping...");
+	while (_jobs_running && _jobs_depth == 0) {
+		//TRACE("Transport::inbound: sleeping...");
 		OS::sleep(0.0005);
 	}
 

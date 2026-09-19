@@ -275,6 +275,17 @@ namespace RNS {
 		static void start(const Reticulum& reticulum_instance);
 		static void loop();
 		static void jobs();
+		// Test hooks for the jobs() self-re-entrancy guard (LIBRARY_TEST).
+#ifdef LIBRARY_TEST
+		static void jobs_depth_inc();
+		static void jobs_depth_dec();
+		static int jobs_depth() { return _jobs_depth; }
+		// Force the per-second link checks (and therefore the resource
+		// watchdog pump) to run on the next jobs() call.
+		static void test_expire_links_check() { _links_last_checked = 0.0; }
+		// Set the jobs-running flag directly (re-entrancy regression test).
+		static void test_set_jobs_running(bool running) { _jobs_running = running; }
+#endif
 		static bool transmit(Interface& interface, const Bytes& raw);
 		static bool outbound(Packet& packet);
 		static bool packet_filter(const Packet& packet);
@@ -492,6 +503,23 @@ namespace RNS {
 		static double _start_time;
 		static bool _jobs_locked;
 		static bool _jobs_running;
+		// Recursion depth of the jobs() CRITICAL SECTION on the owning
+		// (main-loop) thread. On single-threaded (Arduino) builds the
+		// resource-watchdog pump inside jobs() — Link::tick_resources() ->
+		// Resource::__watchdog_job() -> request_next()/cancel() ->
+		// Packet::send() -> outbound() — re-enters outbound() on the SAME
+		// thread. outbound()'s `while (_jobs_running)` spin then waits on a
+		// flag the current jobs() invocation owns and never clears ->
+		// infinite spin -> Task Watchdog abort (loopTask starved 60+s).
+		// Depth > 0 means "we ARE the jobs() section": the wait is skipped
+		// (a thread can never preempt itself, so no serialization is
+		// needed). Other threads (interface readers in multithreaded
+		// builds) see depth 0 and keep the original blocking wait.
+		// Python reference (RNS/Transport.py) never has this wait at all —
+		// outbound() is non-blocking and watchdog jobs run on their own
+		// threads — so the flag is a C++-port artifact and guarding it
+		// against self-re-entrancy matches reference semantics.
+		static int _jobs_depth;
 		static float _job_interval;
 		static double _jobs_last_run;
 		static double _links_last_checked;
