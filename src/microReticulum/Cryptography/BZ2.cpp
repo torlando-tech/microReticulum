@@ -13,7 +13,12 @@
 #include "../Utilities/OS.h"
 
 #ifdef ARDUINO
+#if defined(__has_include)
+#if __has_include(<esp_heap_caps.h>)
 #include <esp_heap_caps.h>
+#define RNS_BZ2_HAS_ESP_HEAP_CAPS
+#endif
+#endif
 #endif
 
 namespace RNS { namespace Cryptography {
@@ -53,12 +58,16 @@ const Bytes bz2_decompress(const Bytes& data, size_t max_output_size) {
 #endif
 
 #ifdef ARDUINO
-	// Allocate from PSRAM if available
+	// Allocate from PSRAM where the platform provides ESP heap caps.
+#ifdef RNS_BZ2_HAS_ESP_HEAP_CAPS
 	char* output = (char*)heap_caps_malloc(output_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 	if (!output) {
 		// Fall back to regular heap
 		output = (char*)malloc(output_size);
 	}
+#else
+	char* output = (char*)malloc(output_size);
+#endif
 	if (!output) {
 		ERROR("bz2_decompress: Failed to allocate output buffer");
 		return Bytes();
