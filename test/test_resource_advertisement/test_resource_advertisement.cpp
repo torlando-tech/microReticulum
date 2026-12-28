@@ -44,6 +44,11 @@ void operator delete(void* p, size_t) noexcept { std::free(p); }
 void operator delete[](void* p, size_t) noexcept { std::free(p); }
 #endif
 
+static Resource link_started_resource = {Type::NONE};
+static void capture_link_started_resource(const Resource& resource) {
+	link_started_resource = resource;
+}
+
 struct ResourceFixture {
 	Link link;
 	ResourceAdvertisement adv;
@@ -221,6 +226,35 @@ static void test_decompression_allocation_failure_recovers_for_following_deliver
 	TEST_ASSERT_EQUAL(Type::Resource::COMPLETE, following.status());
 	TEST_ASSERT_EQUAL_MEMORY(next_payload.data(), following.data().data(), next_payload.size());
 #endif
+}
+
+static void test_link_resource_limits_apply_to_incoming_admissions() {
+	ResourceFixture limited(Bytes("x"));
+	limited.adv._t = 2000 * 464;
+	limited.adv._d = 16;
+	limited.link.set_resource_strategy(Type::Link::ACCEPT_ALL);
+	limited.link.set_resource_limits(16, 16);
+	limited.link.set_resource_started_callback(capture_link_started_resource);
+	link_started_resource = {Type::NONE};
+	Packet limited_packet(limited.link, limited.link.encrypt(limited.adv.pack()));
+	limited_packet.link(limited.link);
+	limited_packet.context(Type::Packet::RESOURCE_ADV);
+	limited.link.receive(limited_packet);
+	TEST_ASSERT_FALSE(static_cast<bool>(link_started_resource));
+
+	Bytes next_payload("valid after Link admission rejection");
+	ResourceFixture next(next_payload);
+	next.link = limited.link;
+	next.link.set_resource_limits(1024, 1024);
+	link_started_resource = {Type::NONE};
+	Packet next_packet(next.link, next.link.encrypt(next.adv.pack()));
+	next_packet.link(next.link);
+	next_packet.context(Type::Packet::RESOURCE_ADV);
+	next.link.receive(next_packet);
+	TEST_ASSERT_TRUE(static_cast<bool>(link_started_resource));
+	link_started_resource.receive_part(Packet(next.link, next.part));
+	TEST_ASSERT_EQUAL(Type::Resource::COMPLETE, link_started_resource.status());
+	TEST_ASSERT_EQUAL_MEMORY(next_payload.data(), link_started_resource.data().data(), next_payload.size());
 }
 
 static void test_response_size_limit_policy() {
@@ -533,6 +567,7 @@ int runUnityTests(void) {
 	RUN_TEST(test_accept_rejects_transfer_over_limit_before_part_allocation);
 	RUN_TEST(test_allocation_failure_recovers_for_following_delivery);
 	RUN_TEST(test_decompression_allocation_failure_recovers_for_following_delivery);
+	RUN_TEST(test_link_resource_limits_apply_to_incoming_admissions);
 	RUN_TEST(test_response_size_limit_policy);
 	RUN_TEST(test_wire_sizes_remain_64_bit_until_validation);
 	RUN_TEST(test_accept_rejects_unrepresentable_part_geometry);
