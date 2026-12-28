@@ -1404,7 +1404,8 @@ void Link::receive(const Packet& packet) {
 									Resource response_resource = Resource::accept(
 										packet, /*callback=*/nullptr,
 										/*progress_callback=*/response_resource_progress_trampoline,
-										request_id, pending_request.max_response_size());
+										request_id, pending_request.max_response_size(),
+										pending_request.max_response_size());
 									if (response_resource) {
 										if (pending_request.response_transfer_size() == 0) {
 											pending_request.response_size(ResourceAdvertisement::read_size(packet));

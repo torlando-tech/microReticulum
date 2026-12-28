@@ -9,6 +9,7 @@
 #include <cstring>
 #include <vector>
 #include <limits>
+#include <new>
 #include "../Log.h"
 #include "../Utilities/OS.h"
 
@@ -70,7 +71,7 @@ const Bytes bz2_decompress(const Bytes& data, size_t max_output_size) {
 #endif
 	if (!output) {
 		ERROR("bz2_decompress: Failed to allocate output buffer");
-		return Bytes();
+		throw std::bad_alloc();
 	}
 #else
 	std::vector<char> output_vec(output_size);
