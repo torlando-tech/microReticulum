@@ -23,6 +23,10 @@ const Bytes bz2_decompress(const Bytes& data, size_t max_output_size) {
 	if (data.empty()) {
 		return Bytes();
 	}
+	if (data.size() > std::numeric_limits<unsigned int>::max()) {
+		ERROR("bz2_decompress: input exceeds the decoder's unsigned-int span");
+		return Bytes();
+	}
 
 #ifdef ARDUINO
 	// Keep each synchronous decoder call bounded. Resource assembly runs on the
@@ -40,9 +44,12 @@ const Bytes bz2_decompress(const Bytes& data, size_t max_output_size) {
 #ifdef ARDUINO
 	const size_t output_size = std::min(MIN_OUTPUT_SIZE, output_limit);
 #else
+	// Avoid wrapping the heuristic multiplication on large native inputs.
+	const size_t estimated_output_size = data.size() > MAX_OUTPUT_SIZE / 100
+		? MAX_OUTPUT_SIZE
+		: std::max(data.size() * 100, MIN_OUTPUT_SIZE);
 	const size_t output_size = std::min(
-		std::min(std::max(data.size() * 100, MIN_OUTPUT_SIZE), MAX_OUTPUT_SIZE),
-		output_limit);
+		std::min(estimated_output_size, MAX_OUTPUT_SIZE), output_limit);
 #endif
 
 #ifdef ARDUINO

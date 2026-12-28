@@ -2,6 +2,7 @@
 
 #include "microReticulum/Resource.h"
 #include "microReticulum/Bytes.h"
+#include "microReticulum/Packet.h"
 #include "microReticulum/Type.h"
 #include "microReticulum/Utilities/SizeLimit.h"
 
@@ -25,6 +26,22 @@ static void test_wire_sizes_remain_64_bit_until_validation() {
 	TEST_ASSERT_EQUAL_UINT64(adv._t, decoded._t);
 	TEST_ASSERT_EQUAL_UINT64(adv._d, decoded._d);
 	TEST_ASSERT_FALSE(Utilities::within_size_limit(decoded._d, 64 * 1024));
+}
+
+static void test_accept_rejects_unrepresentable_part_geometry() {
+	Link link;
+	ResourceAdvertisement adv;
+	adv._t = UINT64_MAX;
+	adv._d = 1;
+	adv._n = 1;
+	uint8_t hash[16] = {};
+	adv._h = Bytes(hash, sizeof(hash));
+
+	Packet packet(link, Bytes());
+	packet.link(link);
+	packet.plaintext(adv.pack());
+	Resource accepted = Resource::accept(packet);
+	TEST_ASSERT_FALSE(static_cast<bool>(accepted));
 }
 
 // Build a non-trivial ResourceAdvertisement, pack it, unpack it, and assert
@@ -299,6 +316,7 @@ int runUnityTests(void) {
 	UNITY_BEGIN();
 	RUN_TEST(test_response_size_limit_policy);
 	RUN_TEST(test_wire_sizes_remain_64_bit_until_validation);
+	RUN_TEST(test_accept_rejects_unrepresentable_part_geometry);
 	RUN_TEST(test_pack_unpack_round_trip);
 	RUN_TEST(test_nil_request_id_round_trip);
 	RUN_TEST(test_pack_segment_pagination);

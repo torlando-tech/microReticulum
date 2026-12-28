@@ -139,6 +139,22 @@ void testBZ2BoundedDecompression() {
 	TEST_ASSERT_TRUE(oversized_compressed.size() < 64 * 1024);
 	TEST_ASSERT_EQUAL_size_t(0,
 		RNS::Cryptography::bz2_decompress(oversized_compressed, 64 * 1024).size());
+
+	// Exact decoded boundaries remain valid, one byte over is rejected, and a
+	// failure does not poison the next valid decompression.
+	RNS::Bytes boundary;
+	for (size_t i = 0; i < 64 * 1024; ++i) boundary.append((uint8_t)('a' + (i % 23)));
+	RNS::Bytes boundary_compressed = RNS::Cryptography::bz2_compress(boundary);
+	TEST_ASSERT_TRUE(boundary_compressed.size() > 0);
+	RNS::Bytes boundary_round_trip = RNS::Cryptography::bz2_decompress(
+		boundary_compressed, boundary.size());
+	TEST_ASSERT_EQUAL_size_t(boundary.size(), boundary_round_trip.size());
+	TEST_ASSERT_EQUAL_MEMORY(boundary.data(), boundary_round_trip.data(), boundary.size());
+	TEST_ASSERT_EQUAL_size_t(0,
+		RNS::Cryptography::bz2_decompress(boundary_compressed, boundary.size() - 1).size());
+	RNS::Bytes following_valid = RNS::Cryptography::bz2_decompress(small_compressed, 64 * 1024);
+	TEST_ASSERT_EQUAL_size_t(small.size(), following_valid.size());
+	TEST_ASSERT_EQUAL_MEMORY(small.data(), following_valid.data(), small.size());
 }
 
 void testCrc8() {
