@@ -77,10 +77,20 @@ static void capture_link_started_resource(const Resource& resource) {
 	link_started_resource = resource;
 }
 
+static size_t response_failed_calls = 0;
+static void count_response_failed(const RequestReceipt&) {
+	++response_failed_calls;
+}
+
 struct ResourceFixture {
 	Link link;
 	ResourceAdvertisement adv;
 	Bytes part;
+	bool teardown_on_destroy = false;
+
+	~ResourceFixture() {
+		if (teardown_on_destroy) link.teardown();
+	}
 
 	ResourceFixture(const Bytes& payload, bool compressed = false) {
 		uint8_t destination_hash[16] = {};
@@ -343,6 +353,147 @@ static void test_link_resource_limits_apply_to_incoming_admissions() {
 	link_started_resource.receive_part(Packet(next.link, next.part));
 	TEST_ASSERT_EQUAL(Type::Resource::COMPLETE, link_started_resource.status());
 	TEST_ASSERT_EQUAL_MEMORY(next_payload.data(), link_started_resource.data().data(), next_payload.size());
+}
+
+static RequestReceipt make_response_request(ResourceFixture& fixture, size_t request_limit) {
+	response_failed_calls = 0;
+	Bytes request_data;
+	for (size_t i = 0; i < Type::Link::MDU + 1; ++i) request_data.append('x');
+	RequestReceipt receipt = fixture.link.request(
+		Bytes("response-path"), request_data, nullptr, count_response_failed,
+		nullptr, 30.0, request_limit);
+	if (receipt) fixture.adv._q = receipt.request_id();
+	fixture.teardown_on_destroy = static_cast<bool>(receipt);
+	fixture.adv._p = true;
+	fixture.adv._f = static_cast<uint8_t>(fixture.adv._f | 0x10);
+	fixture.link.set_resource_started_callback(capture_link_started_resource);
+	link_started_resource = {Type::NONE};
+	return receipt;
+}
+
+static void receive_response_advertisement(ResourceFixture& fixture) {
+	Packet packet(fixture.link, fixture.link.encrypt(fixture.adv.pack()));
+	packet.link(fixture.link);
+	packet.context(Type::Packet::RESOURCE_ADV);
+	fixture.link.receive(packet);
+}
+
+struct ResponseFixture : ResourceFixture {
+	RequestReceipt receipt = {Type::NONE};
+
+	explicit ResponseFixture(size_t request_limit) : ResourceFixture(Bytes("x")) {
+		receipt = make_response_request(*this, request_limit);
+	}
+};
+
+static void test_link_limit_is_not_overridden_by_larger_request_limit() {
+	ResourceFixture fixture(Bytes("x"));
+	RequestReceipt receipt = make_response_request(fixture, 64 * 1024);
+	TEST_ASSERT_TRUE(static_cast<bool>(receipt));
+	fixture.link.set_resource_limits(32 * 1024, 32 * 1024);
+	fixture.adv._d = 32 * 1024 + 1;
+	fixture.adv._t = fixture.adv._d + 16;
+	receive_response_advertisement(fixture);
+	TEST_ASSERT_EQUAL(Type::RequestReceipt::FAILED, receipt.get_status());
+	TEST_ASSERT_EQUAL_size_t(1, response_failed_calls);
+	TEST_ASSERT_FALSE(static_cast<bool>(link_started_resource));
+}
+
+static void test_request_limit_remains_stricter_than_link_limit() {
+	{
+		ResponseFixture fixture(32 * 1024);
+		TEST_ASSERT_TRUE(static_cast<bool>(fixture.receipt));
+		fixture.link.set_resource_limits(128 * 1024, 128 * 1024);
+		fixture.adv._d = 32 * 1024;
+		fixture.adv._t = 32 * 1024;
+		receive_response_advertisement(fixture);
+		TEST_ASSERT_TRUE(static_cast<bool>(link_started_resource));
+		TEST_ASSERT_EQUAL_size_t(0, response_failed_calls);
+	}
+	{
+		ResponseFixture fixture(32 * 1024);
+		fixture.link.set_resource_limits(128 * 1024, 128 * 1024);
+		fixture.adv._d = 32 * 1024 + 1;
+		fixture.adv._t = 32 * 1024;
+		receive_response_advertisement(fixture);
+		TEST_ASSERT_EQUAL(Type::RequestReceipt::FAILED, fixture.receipt.get_status());
+	}
+	{
+		ResponseFixture fixture(32 * 1024);
+		fixture.link.set_resource_limits(128 * 1024, 128 * 1024);
+		fixture.adv._d = 32 * 1024;
+		fixture.adv._t = 32 * 1024 + 1;
+		receive_response_advertisement(fixture);
+		TEST_ASSERT_EQUAL(Type::RequestReceipt::FAILED, fixture.receipt.get_status());
+	}
+}
+
+static void test_transfer_limit_accounts_for_transport_overhead() {
+	ResponseFixture fixture(64 * 1024);
+	TEST_ASSERT_TRUE(static_cast<bool>(fixture.receipt));
+	fixture.link.set_resource_limits(32 * 1024, 64 * 1024);
+	fixture.adv._d = 16 * 1024;
+	fixture.adv._t = 32 * 1024 + 16;
+	receive_response_advertisement(fixture);
+	TEST_ASSERT_EQUAL(Type::RequestReceipt::FAILED, fixture.receipt.get_status());
+	TEST_ASSERT_FALSE(static_cast<bool>(link_started_resource));
+}
+
+static void test_decoded_limit_is_independent_of_transport_overhead() {
+	{
+		ResponseFixture fixture(64 * 1024);
+		fixture.link.set_resource_limits(64 * 1024, 32 * 1024);
+		fixture.adv._d = 32 * 1024;
+		fixture.adv._t = 32 * 1024 + 16;
+		receive_response_advertisement(fixture);
+		TEST_ASSERT_TRUE(static_cast<bool>(link_started_resource));
+		TEST_ASSERT_EQUAL_size_t(0, response_failed_calls);
+	}
+	{
+		ResponseFixture fixture(64 * 1024);
+		fixture.link.set_resource_limits(64 * 1024, 32 * 1024);
+		fixture.adv._d = 32 * 1024 + 1;
+		fixture.adv._t = 32 * 1024 + 16;
+		receive_response_advertisement(fixture);
+		TEST_ASSERT_EQUAL(Type::RequestReceipt::FAILED, fixture.receipt.get_status());
+	}
+}
+
+static void test_zero_limits_preserve_unspecified_semantics() {
+	{
+		ResponseFixture fixture(0);
+		fixture.link.set_resource_limits(32 * 1024, 32 * 1024);
+		fixture.adv._d = 32 * 1024 + 1;
+		fixture.adv._t = 1;
+		receive_response_advertisement(fixture);
+		TEST_ASSERT_EQUAL(Type::RequestReceipt::FAILED, fixture.receipt.get_status());
+	}
+	{
+		ResponseFixture fixture(32 * 1024);
+		fixture.link.set_resource_limits(0, 0);
+		fixture.adv._d = 32 * 1024 + 1;
+		fixture.adv._t = 1;
+		receive_response_advertisement(fixture);
+		TEST_ASSERT_EQUAL(Type::RequestReceipt::FAILED, fixture.receipt.get_status());
+	}
+	{
+		ResponseFixture fixture(0);
+		fixture.link.set_resource_limits(0, 0);
+		fixture.adv._d = 64 * 1024 + 1;
+		fixture.adv._t = 64 * 1024 + 16;
+		receive_response_advertisement(fixture);
+		TEST_ASSERT_TRUE(static_cast<bool>(link_started_resource));
+		TEST_ASSERT_EQUAL_size_t(0, response_failed_calls);
+	}
+}
+
+static void test_completed_response_enforces_transfer_limit() {
+	ResponseFixture fixture(64 * 1024);
+	TEST_ASSERT_TRUE(static_cast<bool>(fixture.receipt));
+	fixture.link.set_resource_limits(32 * 1024, 64 * 1024);
+	fixture.link.handle_response(fixture.receipt.request_id(), Bytes("x"),
+		16 * 1024, 32 * 1024 + 16);
+	TEST_ASSERT_EQUAL(Type::RequestReceipt::FAILED, fixture.receipt.get_status());
 }
 
 static void test_response_size_limit_policy() {
@@ -657,6 +808,12 @@ int runUnityTests(void) {
 	RUN_TEST(test_decompression_allocation_failure_recovers_for_following_delivery);
 	RUN_TEST(test_bz2_append_allocation_failure_balances_cleanup);
 	RUN_TEST(test_link_resource_limits_apply_to_incoming_admissions);
+	RUN_TEST(test_link_limit_is_not_overridden_by_larger_request_limit);
+	RUN_TEST(test_request_limit_remains_stricter_than_link_limit);
+	RUN_TEST(test_transfer_limit_accounts_for_transport_overhead);
+	RUN_TEST(test_decoded_limit_is_independent_of_transport_overhead);
+	RUN_TEST(test_zero_limits_preserve_unspecified_semantics);
+	RUN_TEST(test_completed_response_enforces_transfer_limit);
 	RUN_TEST(test_response_size_limit_policy);
 	RUN_TEST(test_wire_sizes_remain_64_bit_until_validation);
 	RUN_TEST(test_accept_rejects_unrepresentable_part_geometry);

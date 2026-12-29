@@ -42,6 +42,12 @@ using namespace RNS::Utilities;
 
 namespace {
 
+inline size_t effective_resource_limit(size_t request_limit, size_t link_limit) {
+	if (request_limit == 0) return link_limit;
+	if (link_limit == 0) return request_limit;
+	return std::min(request_limit, link_limit);
+}
+
 // Outer-envelope splice helpers. Python Reticulum recursively encodes the
 // user payload into the outer msgpack array (umsgpack.packb([...])). In
 // C++14 with typed callbacks we make the callback return its payload as
@@ -1100,9 +1106,12 @@ void Link::handle_response(const Bytes& request_id, const Bytes& response_data, 
 				try {
 					pending_request.response_size(response_size);
 					const size_t request_max_response_size = pending_request.max_response_size();
-					const size_t max_decompressed_size = request_max_response_size != 0
-						? request_max_response_size : _object->_resource_max_decompressed_size;
-					if (!Utilities::within_size_limit(response_size, max_decompressed_size)) {
+					const size_t max_decompressed_size = effective_resource_limit(
+						request_max_response_size, _object->_resource_max_decompressed_size);
+					const size_t max_transfer_size = effective_resource_limit(
+						request_max_response_size, _object->_resource_max_transfer_size);
+					if (!Utilities::within_size_limit(response_size, max_decompressed_size) ||
+						!Utilities::within_size_limit(response_transfer_size, max_transfer_size)) {
 						pending_request.request_timed_out({Type::NONE});
 					}
 					else {
@@ -1399,10 +1408,10 @@ void Link::receive(const Packet& packet) {
 							for (RequestReceipt pending_request : pending_requests) {
 								if (pending_request.request_id() == request_id) {
 									const size_t request_max_response_size = pending_request.max_response_size();
-									const size_t max_decompressed_size = request_max_response_size != 0
-										? request_max_response_size : _object->_resource_max_decompressed_size;
-									const size_t max_transfer_size = request_max_response_size != 0
-										? request_max_response_size : _object->_resource_max_transfer_size;
+									const size_t max_decompressed_size = effective_resource_limit(
+										request_max_response_size, _object->_resource_max_decompressed_size);
+									const size_t max_transfer_size = effective_resource_limit(
+										request_max_response_size, _object->_resource_max_transfer_size);
 									const uint64_t advertised_size = ResourceAdvertisement::read_size(packet);
 									const uint64_t advertised_transfer_size = ResourceAdvertisement::read_transfer_size(packet);
 									if (!Utilities::within_size_limit(advertised_size, max_decompressed_size) ||
