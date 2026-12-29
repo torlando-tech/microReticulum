@@ -7,11 +7,15 @@
 #include "microReticulum/Identity.h"
 #include "microReticulum/Cryptography/BZ2.h"
 #include "microReticulum/Cryptography/X25519.h"
+#if defined(NATIVE)
+#include <bzlib.h>
+#endif
 #include "microReticulum/Cryptography/Ed25519.h"
 #include "microReticulum/Utilities/SizeLimit.h"
 
 #include <stdio.h>
 #include <string.h>
+#include <vector>
 
 using namespace RNS;
 
@@ -21,6 +25,12 @@ using namespace RNS;
 static size_t allocation_failure_size = 0;
 static size_t maximum_allocation_size = 0;
 static bool track_allocations = false;
+static size_t decoder_cleanup_calls = 0;
+static bool track_output_buffer = false;
+static size_t output_buffer_size_for_tracking = 0;
+static size_t output_buffer_allocations = 0;
+static size_t output_buffer_frees = 0;
+static void* tracked_output_buffer = nullptr;
 
 #if defined(NATIVE)
 static void* test_allocate(size_t size) {
@@ -33,15 +43,33 @@ static void* test_allocate(size_t size) {
 	}
 	void* p = std::malloc(size == 0 ? 1 : size);
 	if (!p) throw std::bad_alloc();
+	if (track_output_buffer && size == output_buffer_size_for_tracking) {
+		++output_buffer_allocations;
+		tracked_output_buffer = p;
+	}
 	return p;
+}
+
+static void test_free(void* p) noexcept {
+	if (p != nullptr && p == tracked_output_buffer) {
+		++output_buffer_frees;
+		tracked_output_buffer = nullptr;
+	}
+	std::free(p);
 }
 
 void* operator new(size_t size) { return test_allocate(size); }
 void* operator new[](size_t size) { return test_allocate(size); }
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete[](void* p) noexcept { std::free(p); }
-void operator delete(void* p, size_t) noexcept { std::free(p); }
-void operator delete[](void* p, size_t) noexcept { std::free(p); }
+void operator delete(void* p) noexcept { test_free(p); }
+void operator delete[](void* p) noexcept { test_free(p); }
+void operator delete(void* p, size_t) noexcept { test_free(p); }
+void operator delete[](void* p, size_t) noexcept { test_free(p); }
+
+extern "C" int __real_BZ2_bzDecompressEnd(bz_stream* stream);
+extern "C" int __wrap_BZ2_bzDecompressEnd(bz_stream* stream) {
+	++decoder_cleanup_calls;
+	return __real_BZ2_bzDecompressEnd(stream);
+}
 #endif
 
 static Resource link_started_resource = {Type::NONE};
@@ -225,6 +253,66 @@ static void test_decompression_allocation_failure_recovers_for_following_deliver
 	following.receive_part(Packet(next.link, next.part));
 	TEST_ASSERT_EQUAL(Type::Resource::COMPLETE, following.status());
 	TEST_ASSERT_EQUAL_MEMORY(next_payload.data(), following.data().data(), next_payload.size());
+#endif
+}
+
+static void test_bz2_append_allocation_failure_balances_cleanup() {
+#if defined(NATIVE)
+	Bytes payload;
+	for (size_t i = 0; i < 64 * 1024; ++i) {
+		payload.append(static_cast<uint8_t>('a' + (i % 23)));
+	}
+	Bytes compressed = Cryptography::bz2_compress(payload);
+	TEST_ASSERT_TRUE(compressed.size() > 0);
+
+	// The native output vector is capped by this public limit. Fail the first
+	// Bytes allocation after decoder initialization, while its output buffer is
+	// live, and require both owners to release on every unwinding path.
+	const size_t output_buffer_size = 128 * 1024;
+	decoder_cleanup_calls = 0;
+	output_buffer_allocations = 0;
+	output_buffer_frees = 0;
+	tracked_output_buffer = nullptr;
+	const size_t failed_attempts = 3;
+	for (size_t attempt = 0; attempt < failed_attempts; ++attempt) {
+		track_output_buffer = true;
+		output_buffer_size_for_tracking = output_buffer_size;
+		allocation_failure_size = sizeof(std::vector<uint8_t>);
+		bool threw = false;
+		try {
+			Bytes ignored = Cryptography::bz2_decompress(compressed, output_buffer_size);
+			(void)ignored;
+		}
+		catch (const std::bad_alloc&) {
+			threw = true;
+		}
+		allocation_failure_size = 0;
+		track_output_buffer = false;
+		TEST_ASSERT_TRUE(threw);
+		TEST_ASSERT_EQUAL_size_t(attempt + 1, decoder_cleanup_calls);
+		TEST_ASSERT_EQUAL_size_t(attempt + 1, output_buffer_allocations);
+		TEST_ASSERT_EQUAL_size_t(attempt + 1, output_buffer_frees);
+		TEST_ASSERT_TRUE(tracked_output_buffer == nullptr);
+	}
+
+	track_output_buffer = true;
+	output_buffer_size_for_tracking = output_buffer_size;
+	Bytes decoded;
+	bool completed = false;
+	try {
+		decoded = Cryptography::bz2_decompress(compressed, output_buffer_size);
+		completed = true;
+	}
+	catch (const std::bad_alloc&) {
+	}
+	track_output_buffer = false;
+	TEST_ASSERT_TRUE(completed);
+	TEST_ASSERT_EQUAL_size_t(payload.size(), decoded.size());
+	TEST_ASSERT_EQUAL_MEMORY(payload.data(), decoded.data(), payload.size());
+	TEST_ASSERT_EQUAL_size_t(failed_attempts + 1, decoder_cleanup_calls);
+	TEST_ASSERT_EQUAL_size_t(failed_attempts + 1, output_buffer_allocations);
+	TEST_ASSERT_EQUAL_size_t(failed_attempts + 1, output_buffer_frees);
+	TEST_ASSERT_TRUE(tracked_output_buffer == nullptr);
 #endif
 }
 
@@ -567,6 +655,7 @@ int runUnityTests(void) {
 	RUN_TEST(test_accept_rejects_transfer_over_limit_before_part_allocation);
 	RUN_TEST(test_allocation_failure_recovers_for_following_delivery);
 	RUN_TEST(test_decompression_allocation_failure_recovers_for_following_delivery);
+	RUN_TEST(test_bz2_append_allocation_failure_balances_cleanup);
 	RUN_TEST(test_link_resource_limits_apply_to_incoming_admissions);
 	RUN_TEST(test_response_size_limit_policy);
 	RUN_TEST(test_wire_sizes_remain_64_bit_until_validation);

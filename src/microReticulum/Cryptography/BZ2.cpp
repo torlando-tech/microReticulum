@@ -10,6 +10,8 @@
 #include <vector>
 #include <limits>
 #include <new>
+#include <cstdlib>
+#include <memory>
 #include "../Log.h"
 #include "../Utilities/OS.h"
 
@@ -69,6 +71,9 @@ const Bytes bz2_decompress(const Bytes& data, size_t max_output_size) {
 #else
 	char* output = (char*)malloc(output_size);
 #endif
+#ifdef ARDUINO
+	std::unique_ptr<char, void (*)(void*)> output_owner(output, &std::free);
+#endif
 	if (!output) {
 		ERROR("bz2_decompress: Failed to allocate output buffer");
 		throw std::bad_alloc();
@@ -80,6 +85,14 @@ const Bytes bz2_decompress(const Bytes& data, size_t max_output_size) {
 
 	bz_stream stream;
 	memset(&stream, 0, sizeof(stream));
+	struct DecoderCleanup {
+		bz_stream& stream;
+		~DecoderCleanup() {
+			if (stream.state != nullptr) {
+				BZ2_bzDecompressEnd(&stream);
+			}
+		}
+	} decoder_cleanup{stream};
 
 	int ret = BZ2_bzDecompressInit(&stream, 0,
 #ifdef ARDUINO
@@ -89,9 +102,6 @@ const Bytes bz2_decompress(const Bytes& data, size_t max_output_size) {
 #endif
 	);
 	if (ret != BZ_OK) {
-#ifdef ARDUINO
-		free(output);
-#endif
 		return Bytes();
 	}
 
@@ -112,10 +122,6 @@ const Bytes bz2_decompress(const Bytes& data, size_t max_output_size) {
 			size_t decompressed = output_size - stream.avail_out;
 			if (decompressed > output_limit - std::min(result.size(), output_limit)) {
 				WARNINGF("bz2_decompress: output exceeds %zu byte limit", output_limit);
-				BZ2_bzDecompressEnd(&stream);
-#ifdef ARDUINO
-				free(output);
-#endif
 				return Bytes();
 			}
 			result.append(reinterpret_cast<uint8_t*>(output), decompressed);
@@ -124,10 +130,6 @@ const Bytes bz2_decompress(const Bytes& data, size_t max_output_size) {
 			       iteration, ret, decompressed, result.size(), stream.avail_in);
 			if (ret == BZ_OK && decompressed == 0 && stream.avail_in == input_before) {
 				WARNING("bz2_decompress: malformed stream made no progress");
-				BZ2_bzDecompressEnd(&stream);
-#ifdef ARDUINO
-				free(output);
-#endif
 				return Bytes();
 			}
 
@@ -141,18 +143,10 @@ const Bytes bz2_decompress(const Bytes& data, size_t max_output_size) {
 			Utilities::OS::run_loop();
 		} else {
 			DEBUGF("bz2_decompress: iter=%d, FAILED ret=%d", iteration, ret);
-			BZ2_bzDecompressEnd(&stream);
-#ifdef ARDUINO
-			free(output);
-#endif
 			return Bytes();
 		}
 	} while (stream.avail_in > 0 || ret != BZ_STREAM_END);
 
-	BZ2_bzDecompressEnd(&stream);
-#ifdef ARDUINO
-	free(output);
-#endif
 	DEBUGF("bz2_decompress: final output size=%zu", result.size());
 	return result;
 #else
