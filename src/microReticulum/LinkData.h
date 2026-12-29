@@ -124,6 +124,10 @@ namespace RNS {
 		std::set<Resource> _outgoing_resources;
 		std::set<RNS::RequestReceipt> _pending_requests;
 
+		// Optional receiver memory budget; zero preserves legacy behavior.
+		size_t _resource_max_transfer_size = 0;
+		size_t _resource_max_decompressed_size = 0;
+
 	friend class Link;
 	};
 

@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <new>
 
 using namespace RNS;
 using namespace RNS::Utilities;
@@ -60,7 +61,7 @@ Resource and register it with the link. Mirror Python Resource.py:167.
 
 Returns a Resource (or NONE on rejection / duplicate).
 */
-Resource Resource::accept(const Packet& advertisement_packet, Callbacks::concluded callback /*= nullptr*/, Callbacks::progress progress_callback /*= nullptr*/, const Bytes& request_id /*= {Bytes::NONE}*/, size_t max_decompressed_size /*= 0*/) {
+Resource Resource::accept(const Packet& advertisement_packet, Callbacks::concluded callback /*= nullptr*/, Callbacks::progress progress_callback /*= nullptr*/, const Bytes& request_id /*= {Bytes::NONE}*/, size_t max_decompressed_size /*= 0*/, size_t max_transfer_size /*= 0*/) {
 	ResourceAdvertisement adv = ResourceAdvertisement::unpack(advertisement_packet.plaintext());
 	if (!adv._h) {
 		DEBUG("Could not decode resource advertisement, dropping resource");
@@ -69,6 +70,12 @@ Resource Resource::accept(const Packet& advertisement_packet, Callbacks::conclud
 	if (!Utilities::within_size_limit(adv._d, max_decompressed_size)) {
 		WARNINGF("Rejecting resource with advertised size %llu above %zu byte limit",
 			static_cast<unsigned long long>(adv._d), max_decompressed_size);
+		Resource::reject(advertisement_packet);
+		return {Type::NONE};
+	}
+	if (!Utilities::within_size_limit(adv._t, max_transfer_size)) {
+		WARNINGF("Rejecting resource with advertised transfer size %llu above %zu byte limit",
+			static_cast<unsigned long long>(adv._t), max_transfer_size);
 		Resource::reject(advertisement_packet);
 		return {Type::NONE};
 	}
@@ -100,7 +107,6 @@ Resource Resource::accept(const Packet& advertisement_packet, Callbacks::conclud
 	resource._object->_initiator         = false;
 	resource._object->_callbacks._concluded = callback;
 	resource._object->_callbacks._progress  = progress_callback;
-	resource._object->_total_parts       = static_cast<uint32_t>((adv._t + resource._object->_sdu - 1) / resource._object->_sdu);
 	resource._object->_received_count    = 0;
 	resource._object->_outstanding_parts = 0;
 	resource._object->_window            = Type::Resource::WINDOW;
@@ -125,20 +131,43 @@ Resource Resource::accept(const Packet& advertisement_packet, Callbacks::conclud
 		resource._object->_max_decompressed_size = max_decompressed_size;
 	}
 
+	// Validate the attacker-controlled geometry before reserving part slots or
+	// hashmap storage. Use division/remainder so the calculation cannot wrap.
+	const uint64_t sdu = resource._object->_sdu;
+	const uint64_t total_parts = sdu == 0
+		? 0 : adv._t / sdu + (adv._t % sdu != 0);
+	if (sdu == 0 ||
+	    total_parts > std::numeric_limits<uint32_t>::max() ||
+	    total_parts > resource._object->_parts.max_size() ||
+	    total_parts > std::numeric_limits<size_t>::max() / Type::Resource::MAPHASH_LEN) {
+		WARNINGF("Rejecting resource with invalid part geometry (transfer=%llu, SDU=%llu)",
+			static_cast<unsigned long long>(adv._t),
+			static_cast<unsigned long long>(sdu));
+		Resource::reject(advertisement_packet);
+		return {Type::NONE};
+	}
+	resource._object->_total_parts = static_cast<uint32_t>(total_parts);
+
 	// Pre-allocate the parts buffer with empty slots; receive_part() fills
 	// each slot as the corresponding packet arrives.
-	resource._object->_parts.clear();
-	resource._object->_parts.reserve(resource._object->_total_parts);
-	for (uint32_t i = 0; i < resource._object->_total_parts; ++i) {
-		resource._object->_parts.push_back({Type::NONE});
+	try {
+		resource._object->_parts.clear();
+		resource._object->_parts.reserve(resource._object->_total_parts);
+		for (uint32_t i = 0; i < resource._object->_total_parts; ++i) {
+			resource._object->_parts.push_back({Type::NONE});
+		}
+		// Hashmap holds N x MAPHASH_LEN bytes; pre-zero so missing entries are
+		// detectable by comparing to a zero-block.
+		resource._object->_hashmap = Bytes();
+		for (size_t i = 0; i < static_cast<size_t>(resource._object->_total_parts) * Type::Resource::MAPHASH_LEN; ++i) {
+			resource._object->_hashmap.append(uint8_t(0));
+		}
+		resource._object->_hashmap_height = 0;
 	}
-	// Hashmap holds N x MAPHASH_LEN bytes; pre-zero so missing entries are
-	// detectable by comparing to a zero-block.
-	resource._object->_hashmap = Bytes();
-	for (size_t i = 0; i < static_cast<size_t>(resource._object->_total_parts) * Type::Resource::MAPHASH_LEN; ++i) {
-		resource._object->_hashmap.append(uint8_t(0));
+	catch (const std::bad_alloc&) {
+		WARNING("Rejecting resource because receiver allocation failed");
+		return {Type::NONE};
 	}
-	resource._object->_hashmap_height = 0;
 
 	if (link.has_incoming_resource(resource)) {
 		DEBUGF("Ignoring resource advertisement for %s, resource already transferring", resource._object->_hash.toHex().c_str());
@@ -708,6 +737,17 @@ void Resource::assemble() {
 		// Strip random_hash prefix (Python Resource.py:682).
 		Bytes data = plaintext.mid(Type::Resource::RANDOM_HASH_SIZE);
 
+		// Plaintext is already decoded. Check it against the advertised size
+		// before hashing or proving; compressed output is checked below after
+		// decompression, when its decoded size is known.
+		if (!_object->_compressed && data.size() > _object->_total_size) {
+			WARNINGF("Resource::assemble: plain output exceeds advertised size (%zu > %zu)",
+				data.size(), _object->_total_size);
+			_object->_status = Type::Resource::CORRUPT;
+			cancel();
+			return;
+		}
+
 		// Decompress if the sender flagged the resource as compressed.
 		// Python auto-compresses with bz2 when it shrinks the payload
 		// (Resource.py:684), and DIRECT/propagation sends to a
@@ -715,12 +755,28 @@ void Resource::assemble() {
 		// vendors libbz2 + Cryptography::bz2_decompress so the
 		// inbound compressed path works. Order matches Python: strip random_hash, THEN
 		// decompress, THEN verify the hash over the decompressed content.
-		// The streaming decoder enforces max_decompressed_size before append;
-		// ESP32 uses low-memory mode and bounded 16 KiB progress chunks.
+		// The streaming decoder enforces the applicable output limit before
+		// append; ESP32 uses low-memory mode and bounded 16 KiB progress chunks.
 		if (_object->_compressed) {
-			Bytes decompressed = Cryptography::bz2_decompress(data, _object->_max_decompressed_size);
+			const size_t output_limit = _object->_max_decompressed_size == 0
+				? _object->_total_size
+				: std::min(_object->_max_decompressed_size, _object->_total_size);
+			if (output_limit == 0) {
+				WARNING("Resource::assemble: compressed resource has no output capacity");
+				_object->_status = Type::Resource::CORRUPT;
+				cancel();
+				return;
+			}
+			Bytes decompressed = Cryptography::bz2_decompress(data, output_limit);
 			if (decompressed.size() == 0) {
 				ERRORF("Resource::assemble: bz2_decompress failed for %s", _object->_hash.toHex().c_str());
+				_object->_status = Type::Resource::CORRUPT;
+				cancel();
+				return;
+			}
+			if (decompressed.size() > _object->_total_size) {
+				WARNINGF("Resource::assemble: decoded output exceeds advertised size (%zu > %zu)",
+					decompressed.size(), _object->_total_size);
 				_object->_status = Type::Resource::CORRUPT;
 				cancel();
 				return;
@@ -741,6 +797,8 @@ void Resource::assemble() {
 		Bytes calculated_hash = Identity::full_hash(data + _object->_random_hash);
 		if (calculated_hash != _object->_hash) {
 			_object->_status = Type::Resource::CORRUPT;
+			cancel();
+			return;
 		}
 		else {
 			// Metadata: not supported — pass the whole body through as data.
@@ -750,9 +808,17 @@ void Resource::assemble() {
 			prove();
 		}
 	}
+	catch (const std::bad_alloc&) {
+		ERROR("Error while assembling received resource: allocation failure");
+		_object->_status = Type::Resource::ASSEMBLING;
+		cancel();
+		return;
+	}
 	catch (const std::exception& e) {
 		ERRORF("Error while assembling received resource: %s", e.what());
 		_object->_status = Type::Resource::CORRUPT;
+		cancel();
+		return;
 	}
 
 	_object->_link.resource_concluded(*this);

@@ -105,7 +105,9 @@ namespace RNS {
 	public:
 		// Static creation entry points
 		static void reject(const Packet& advertisement_packet);
-		static Resource accept(const Packet& advertisement_packet, Callbacks::concluded callback = nullptr, Callbacks::progress progress_callback = nullptr, const Bytes& request_id = {Bytes::NONE}, size_t max_decompressed_size = 0);
+		// Zero disables the corresponding admission limit. Request/response
+		// callers apply max_response_size to both transfer and decoded output.
+		static Resource accept(const Packet& advertisement_packet, Callbacks::concluded callback = nullptr, Callbacks::progress progress_callback = nullptr, const Bytes& request_id = {Bytes::NONE}, size_t max_decompressed_size = 0, size_t max_transfer_size = 0);
 
 	public:
 		// Methods in roughly the same order as Python RNS.Resource

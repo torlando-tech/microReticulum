@@ -241,6 +241,7 @@ namespace RNS {
 		void set_resource_concluded_callback(Callbacks::resource_concluded callback);
 		void resource_concluded(const Resource& resource);
 		void set_resource_strategy(Type::Link::resource_strategy strategy);
+		void set_resource_limits(size_t max_transfer_size, size_t max_decompressed_size);
 		void register_outgoing_resource(const Resource& resource);
 		void register_incoming_resource(const Resource& resource);
 		bool has_incoming_resource(const Resource& resource);

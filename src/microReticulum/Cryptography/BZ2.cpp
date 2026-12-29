@@ -9,11 +9,19 @@
 #include <cstring>
 #include <vector>
 #include <limits>
+#include <new>
+#include <cstdlib>
+#include <memory>
 #include "../Log.h"
 #include "../Utilities/OS.h"
 
 #ifdef ARDUINO
+#if defined(__has_include)
+#if __has_include(<esp_heap_caps.h>)
 #include <esp_heap_caps.h>
+#define RNS_BZ2_HAS_ESP_HEAP_CAPS
+#endif
+#endif
 #endif
 
 namespace RNS { namespace Cryptography {
@@ -21,6 +29,10 @@ namespace RNS { namespace Cryptography {
 const Bytes bz2_decompress(const Bytes& data, size_t max_output_size) {
 #if defined(NATIVE) || defined(ARDUINO)
 	if (data.empty()) {
+		return Bytes();
+	}
+	if (data.size() > std::numeric_limits<unsigned int>::max()) {
+		ERROR("bz2_decompress: input exceeds the decoder's unsigned-int span");
 		return Bytes();
 	}
 
@@ -40,21 +52,31 @@ const Bytes bz2_decompress(const Bytes& data, size_t max_output_size) {
 #ifdef ARDUINO
 	const size_t output_size = std::min(MIN_OUTPUT_SIZE, output_limit);
 #else
+	// Avoid wrapping the heuristic multiplication on large native inputs.
+	const size_t estimated_output_size = data.size() > MAX_OUTPUT_SIZE / 100
+		? MAX_OUTPUT_SIZE
+		: std::max(data.size() * 100, MIN_OUTPUT_SIZE);
 	const size_t output_size = std::min(
-		std::min(std::max(data.size() * 100, MIN_OUTPUT_SIZE), MAX_OUTPUT_SIZE),
-		output_limit);
+		std::min(estimated_output_size, MAX_OUTPUT_SIZE), output_limit);
 #endif
 
 #ifdef ARDUINO
-	// Allocate from PSRAM if available
+	// Allocate from PSRAM where the platform provides ESP heap caps.
+#ifdef RNS_BZ2_HAS_ESP_HEAP_CAPS
 	char* output = (char*)heap_caps_malloc(output_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 	if (!output) {
 		// Fall back to regular heap
 		output = (char*)malloc(output_size);
 	}
+#else
+	char* output = (char*)malloc(output_size);
+#endif
+#ifdef ARDUINO
+	std::unique_ptr<char, void (*)(void*)> output_owner(output, &std::free);
+#endif
 	if (!output) {
 		ERROR("bz2_decompress: Failed to allocate output buffer");
-		return Bytes();
+		throw std::bad_alloc();
 	}
 #else
 	std::vector<char> output_vec(output_size);
@@ -63,6 +85,14 @@ const Bytes bz2_decompress(const Bytes& data, size_t max_output_size) {
 
 	bz_stream stream;
 	memset(&stream, 0, sizeof(stream));
+	struct DecoderCleanup {
+		bz_stream& stream;
+		~DecoderCleanup() {
+			if (stream.state != nullptr) {
+				BZ2_bzDecompressEnd(&stream);
+			}
+		}
+	} decoder_cleanup{stream};
 
 	int ret = BZ2_bzDecompressInit(&stream, 0,
 #ifdef ARDUINO
@@ -72,9 +102,6 @@ const Bytes bz2_decompress(const Bytes& data, size_t max_output_size) {
 #endif
 	);
 	if (ret != BZ_OK) {
-#ifdef ARDUINO
-		free(output);
-#endif
 		return Bytes();
 	}
 
@@ -95,10 +122,6 @@ const Bytes bz2_decompress(const Bytes& data, size_t max_output_size) {
 			size_t decompressed = output_size - stream.avail_out;
 			if (decompressed > output_limit - std::min(result.size(), output_limit)) {
 				WARNINGF("bz2_decompress: output exceeds %zu byte limit", output_limit);
-				BZ2_bzDecompressEnd(&stream);
-#ifdef ARDUINO
-				free(output);
-#endif
 				return Bytes();
 			}
 			result.append(reinterpret_cast<uint8_t*>(output), decompressed);
@@ -107,10 +130,6 @@ const Bytes bz2_decompress(const Bytes& data, size_t max_output_size) {
 			       iteration, ret, decompressed, result.size(), stream.avail_in);
 			if (ret == BZ_OK && decompressed == 0 && stream.avail_in == input_before) {
 				WARNING("bz2_decompress: malformed stream made no progress");
-				BZ2_bzDecompressEnd(&stream);
-#ifdef ARDUINO
-				free(output);
-#endif
 				return Bytes();
 			}
 
@@ -124,18 +143,10 @@ const Bytes bz2_decompress(const Bytes& data, size_t max_output_size) {
 			Utilities::OS::run_loop();
 		} else {
 			DEBUGF("bz2_decompress: iter=%d, FAILED ret=%d", iteration, ret);
-			BZ2_bzDecompressEnd(&stream);
-#ifdef ARDUINO
-			free(output);
-#endif
 			return Bytes();
 		}
 	} while (stream.avail_in > 0 || ret != BZ_STREAM_END);
 
-	BZ2_bzDecompressEnd(&stream);
-#ifdef ARDUINO
-	free(output);
-#endif
 	DEBUGF("bz2_decompress: final output size=%zu", result.size());
 	return result;
 #else
@@ -154,11 +165,15 @@ const Bytes bz2_compress(const Bytes& data) {
 	size_t output_size = data.size() + data.size() / 100 + 600;
 
 #ifdef ARDUINO
-	// Allocate from PSRAM if available
+	// Allocate from PSRAM where the platform provides ESP heap caps.
+#ifdef RNS_BZ2_HAS_ESP_HEAP_CAPS
 	char* output = (char*)heap_caps_malloc(output_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 	if (!output) {
 		output = (char*)malloc(output_size);
 	}
+#else
+	char* output = (char*)malloc(output_size);
+#endif
 	if (!output) {
 		ERROR("bz2_compress: Failed to allocate output buffer");
 		return Bytes();

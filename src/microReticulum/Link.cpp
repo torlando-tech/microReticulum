@@ -42,6 +42,12 @@ using namespace RNS::Utilities;
 
 namespace {
 
+inline size_t effective_resource_limit(size_t request_limit, size_t link_limit) {
+	if (request_limit == 0) return link_limit;
+	if (link_limit == 0) return request_limit;
+	return std::min(request_limit, link_limit);
+}
+
 // Outer-envelope splice helpers. Python Reticulum recursively encodes the
 // user payload into the outer msgpack array (umsgpack.packb([...])). In
 // C++14 with typed callbacks we make the callback return its payload as
@@ -1099,8 +1105,13 @@ void Link::handle_response(const Bytes& request_id, const Bytes& response_data, 
 			if (pending_request.request_id() == request_id) {
 				try {
 					pending_request.response_size(response_size);
-					if (!Utilities::within_size_limit(
-							response_size, pending_request.max_response_size())) {
+					const size_t request_max_response_size = pending_request.max_response_size();
+					const size_t max_decompressed_size = effective_resource_limit(
+						request_max_response_size, _object->_resource_max_decompressed_size);
+					const size_t max_transfer_size = effective_resource_limit(
+						request_max_response_size, _object->_resource_max_transfer_size);
+					if (!Utilities::within_size_limit(response_size, max_decompressed_size) ||
+						!Utilities::within_size_limit(response_transfer_size, max_transfer_size)) {
 						pending_request.request_timed_out({Type::NONE});
 					}
 					else {
@@ -1383,7 +1394,10 @@ void Link::receive(const Packet& packet) {
 							// Dispatch to Link::request_resource_concluded() happens
 							// via Link::resource_concluded() on completion;
 							// no trampoline callback required at accept-time.
-							Resource::accept(packet, /*callback=*/nullptr, /*progress_callback=*/nullptr, ResourceAdvertisement::read_request_id(packet));
+							Resource::accept(packet, /*callback=*/nullptr, /*progress_callback=*/nullptr,
+								ResourceAdvertisement::read_request_id(packet),
+								_object->_resource_max_decompressed_size,
+								_object->_resource_max_transfer_size);
 						}
 						else if (ResourceAdvertisement::is_response(packet)) {
 							Bytes request_id = ResourceAdvertisement::read_request_id(packet);
@@ -1393,9 +1407,15 @@ void Link::receive(const Packet& packet) {
 								_object->_pending_requests.begin(), _object->_pending_requests.end());
 							for (RequestReceipt pending_request : pending_requests) {
 								if (pending_request.request_id() == request_id) {
+									const size_t request_max_response_size = pending_request.max_response_size();
+									const size_t max_decompressed_size = effective_resource_limit(
+										request_max_response_size, _object->_resource_max_decompressed_size);
+									const size_t max_transfer_size = effective_resource_limit(
+										request_max_response_size, _object->_resource_max_transfer_size);
 									const uint64_t advertised_size = ResourceAdvertisement::read_size(packet);
-									if (!Utilities::within_size_limit(
-											advertised_size, pending_request.max_response_size())) {
+									const uint64_t advertised_transfer_size = ResourceAdvertisement::read_transfer_size(packet);
+									if (!Utilities::within_size_limit(advertised_size, max_decompressed_size) ||
+										!Utilities::within_size_limit(advertised_transfer_size, max_transfer_size)) {
 										pending_request.response_size(advertised_size);
 										Resource::reject(packet);
 										pending_request.request_timed_out({Type::NONE});
@@ -1404,7 +1424,7 @@ void Link::receive(const Packet& packet) {
 									Resource response_resource = Resource::accept(
 										packet, /*callback=*/nullptr,
 										/*progress_callback=*/response_resource_progress_trampoline,
-										request_id, pending_request.max_response_size());
+										request_id, max_decompressed_size, max_transfer_size);
 									if (response_resource) {
 										if (pending_request.response_transfer_size() == 0) {
 											pending_request.response_size(ResourceAdvertisement::read_size(packet));
@@ -1427,7 +1447,10 @@ void Link::receive(const Packet& packet) {
 									_object->_callbacks._resource(resource_advertisement);
 									// Currently the resource() callback returns void on the
 									// C++ port; accept unconditionally if a callback is set.
-									Resource::accept(packet, _object->_callbacks._resource_concluded);
+									Resource::accept(packet, _object->_callbacks._resource_concluded,
+										nullptr, Bytes(),
+										_object->_resource_max_decompressed_size,
+										_object->_resource_max_transfer_size);
 								}
 								catch (const std::exception& e) {
 									ERRORF("Error while executing resource accept callback from %s. The contained exception was: %s", toString().c_str(), e.what());
@@ -1435,7 +1458,10 @@ void Link::receive(const Packet& packet) {
 							}
 						}
 						else if (_object->_resource_strategy == Type::Link::ACCEPT_ALL) {
-							Resource::accept(packet, _object->_callbacks._resource_concluded);
+							Resource::accept(packet, _object->_callbacks._resource_concluded,
+								nullptr, Bytes(),
+								_object->_resource_max_decompressed_size,
+								_object->_resource_max_transfer_size);
 						}
 					}
 					break;
@@ -1750,6 +1776,12 @@ void Link::set_resource_strategy(resource_strategy strategy) {
 	else {
 		_object->_resource_strategy = strategy;
 	}
+}
+
+void Link::set_resource_limits(size_t max_transfer_size, size_t max_decompressed_size) {
+	assert(_object);
+	_object->_resource_max_transfer_size = max_transfer_size;
+	_object->_resource_max_decompressed_size = max_decompressed_size;
 }
 
 void Link::register_outgoing_resource(const Resource& resource) {
